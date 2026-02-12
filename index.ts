@@ -13,6 +13,7 @@
  * - /subscription - Show subscription models (2000 msg/day, 60K tokens/month)
  * - /paid - Show pay-as-you-go models (pay per token)
  * - /all - Show all available models
+ * - Persist selected models in ~/.pi/agent/models.json
  *
  * Usage:
  *   1. Set NANOGPT_API_KEY environment variable:
@@ -29,6 +30,9 @@
  */
 
 import type { ExtensionAPI } from '@mariozechner/pi-coding-agent';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 
 // Nano-GPT API endpoints
 const NANOGPT_BASE_URL = 'https://nano-gpt.com';
@@ -119,25 +123,24 @@ type NanoGPTModelWithSubscription = NanoGPTModel & {
 };
 
 /**
- * Fetch subscription vendors from explore API
+ * Extract subscription vendors directly from subscription models
+ * This ensures all models have their vendors available in the selection UI
  */
-async function fetchSubscriptionVendors(apiKey: string): Promise<Set<string>> {
-  const url = `${NANOGPT_BASE_URL}/api/explore/text-models?sort=newest&limit=100&offset=0&subscription_only=true`;
-
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'x-api-key': apiKey,
-    },
-  });
-
-  if (!response.ok) {
-    return new Set(); // Return empty set on error
+function extractVendorsFromModels(models: NanoGPTModel[]): string[] {
+  const vendorSet = new Set<string>();
+  
+  for (const model of models) {
+    let label = getModelProviderLabel(model);
+    if (label && label !== 'other') {
+      // Rename organization-owner to Others
+      if (label.toLowerCase().includes('organization') || label.toLowerCase().includes('owner')) {
+        label = 'Others';
+      }
+      vendorSet.add(label);
+    }
   }
-
-  const data = (await response.json()) as NanoGPTExploreResponse;
-  const vendors = new Set(data.data.map((m) => m.provider));
-  return vendors;
+  
+  return Array.from(vendorSet).sort();
 }
 
 /**
@@ -172,20 +175,7 @@ async function fetchNanoGPTModels(
   return data.data || [];
 }
 
-/**
- * Fetch subscription models and filter by subscription vendors
- */
-async function fetchSubscriptionModels(
-  apiKey: string,
-): Promise<NanoGPTModel[]> {
-  const [vendors, allModels] = await Promise.all([
-    fetchSubscriptionVendors(apiKey),
-    fetchNanoGPTModels(apiKey, '/api/subscription/v1/models'),
-  ]);
 
-  // Filter models by subscription vendors
-  return allModels.filter((m) => vendors.has(m.owned_by));
-}
 
 /**
  * Get model capabilities as text (no emojis)
@@ -315,6 +305,58 @@ export default function (pi: ExtensionAPI) {
   // Store user-selected models that will be registered
   const selectedModels: NanoGPTModel[] = [];
 
+  // Load previously selected models from models.json
+  function loadPersistedModels(): void {
+    try {
+      const piAgentDir = join(homedir(), '.pi', 'agent');
+      const modelsJsonPath = join(piAgentDir, 'models.json');
+
+      if (existsSync(modelsJsonPath)) {
+        const content = readFileSync(modelsJsonPath, 'utf-8');
+        const modelsConfig = JSON.parse(content);
+
+        if (modelsConfig.providers?.['nano-gpt']?.models) {
+          const persistedModels = modelsConfig.providers['nano-gpt'].models;
+          
+          // Convert persisted models to NanoGPTModel format
+          for (const pm of persistedModels) {
+            const model: NanoGPTModel = {
+              id: pm.id,
+              object: 'model',
+              created: 0,
+              owned_by: pm.id.includes('/') ? pm.id.split('/')[0] : 'nano-gpt',
+              name: pm.name,
+              context_length: pm.contextWindow,
+              max_output_tokens: pm.maxTokens,
+              capabilities: {
+                reasoning: pm.reasoning,
+                vision: pm.input?.includes('image'),
+              },
+              pricing: pm.cost && (pm.cost.input > 0 || pm.cost.output > 0)
+                ? {
+                    prompt: pm.cost.input,
+                    completion: pm.cost.output,
+                    currency: 'USD',
+                    unit: 'M',
+                  }
+                : undefined,
+            };
+            
+            // Only add if not already in selectedModels
+            if (!selectedModels.find((m) => m.id === pm.id)) {
+              selectedModels.push(model);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('Failed to load persisted models:', error);
+    }
+  }
+
+  // Load persisted models at startup
+  loadPersistedModels();
+
   // Register provider WITHOUT models initially
   pi.registerProvider('nano-gpt', {
     baseUrl: `${NANOGPT_BASE_URL}/v1`,
@@ -350,17 +392,18 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  // Add model, register it in provider, and activate it immediately
-  async function addAndActivateModel(
-    ctx: any,
-    model: NanoGPTModel,
-  ): Promise<void> {
-    const exists = selectedModels.find((m) => m.id === model.id);
-    if (!exists) {
-      selectedModels.push(model);
+  // Add models to selection and register them in provider
+  function addModelsToSelection(models: NanoGPTModel[]): void {
+    for (const model of models) {
+      const exists = selectedModels.find((m) => m.id === model.id);
+      if (!exists) {
+        selectedModels.push(model);
+      }
     }
+  }
 
-    // Register directly in the model registry for immediate availability
+  // Register selected models in the model registry for immediate availability
+  function registerSelectedModels(ctx: any): void {
     ctx.modelRegistry.registerProvider('nano-gpt', {
       baseUrl: `${NANOGPT_BASE_URL}/v1`,
       apiKey: 'NANOGPT_API_KEY',
@@ -384,18 +427,86 @@ export default function (pi: ExtensionAPI) {
         maxTokens: m.max_output_tokens || 4096,
       })),
     });
+  }
+
+  // Persist selected models to ~/.pi/agent/models.json
+  function persistModelsToFile(): void {
+    try {
+      const piAgentDir = join(homedir(), '.pi', 'agent');
+      const modelsJsonPath = join(piAgentDir, 'models.json');
+
+      // Ensure directory exists
+      if (!existsSync(piAgentDir)) {
+        mkdirSync(piAgentDir, { recursive: true });
+      }
+
+      // Read existing models.json or create new structure
+      let modelsConfig: any = { providers: {} };
+      if (existsSync(modelsJsonPath)) {
+        try {
+          const content = readFileSync(modelsJsonPath, 'utf-8');
+          modelsConfig = JSON.parse(content);
+        } catch (e) {
+          console.warn('Failed to parse models.json, creating new file');
+        }
+      }
+
+      // Ensure providers object exists
+      if (!modelsConfig.providers) {
+        modelsConfig.providers = {};
+      }
+
+      // Update nano-gpt provider with selected models
+      modelsConfig.providers['nano-gpt'] = {
+        baseUrl: `${NANOGPT_BASE_URL}/v1`,
+        api: 'openai-completions',
+        apiKey: 'NANOGPT_API_KEY',
+        models: selectedModels.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          reasoning: m.capabilities?.reasoning || false,
+          input: m.capabilities?.vision ? ['text', 'image'] : ['text'],
+          contextWindow: m.context_length || 128000,
+          maxTokens: m.max_output_tokens || 4096,
+          cost: m.pricing
+            ? {
+                input: m.pricing.prompt,
+                output: m.pricing.completion,
+                cacheRead: 0,
+                cacheWrite: 0,
+              }
+            : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        })),
+      };
+
+      // Write back to file
+      writeFileSync(modelsJsonPath, JSON.stringify(modelsConfig, null, 2), 'utf-8');
+    } catch (error) {
+      console.error('Failed to persist models to models.json:', error);
+    }
+  }
+
+  // Add model, register it in provider, and activate it immediately
+  async function addAndActivateModel(
+    ctx: any,
+    model: NanoGPTModel,
+  ): Promise<boolean> {
+    addModelsToSelection([model]);
+    registerSelectedModels(ctx);
 
     const registeredModel = ctx.modelRegistry.find('nano-gpt', model.id);
     if (!registeredModel) {
       ctx.ui.notify(`Model added. Use: /model nano-gpt/${model.id}`, 'info');
-      return;
+      return false;
     }
 
     const switched = await pi.setModel(registeredModel);
     if (switched) {
       ctx.ui.notify(`Model activo: ${model.id}`, 'success');
+      return true;
     } else {
       ctx.ui.notify(`Model added. Use: /model nano-gpt/${model.id}`, 'info');
+      return false;
     }
   }
 
@@ -508,7 +619,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  // Register /subscription command - shows subscription vendors first
+  // Register /subscription command - shows subscription vendors first with multi-select
   pi.registerCommand('subscription', {
     description: 'Show Nano-GPT subscription vendors (2000 msg/day, 60K/month)',
     handler: async (_args, ctx) => {
@@ -533,168 +644,261 @@ export default function (pi: ExtensionAPI) {
           cache.set('subscription', allModels);
         }
 
-        // Check cache first - cache vendors as array, not Set
+        // Extract vendors directly from subscription models
         let vendors = cache.get('subscription-vendors') as string[] | undefined;
         if (!vendors || vendors.length === 0) {
-          const exploreData = await fetchSubscriptionVendors(apiKey);
-          vendors = Array.from(exploreData).sort();
+          vendors = extractVendorsFromModels(allModels);
           cache.set('subscription-vendors', vendors);
         }
 
-        const modelProviders = Array.from(
-          new Set(allModels.map((m) => getModelProviderLabel(m))),
-        ).sort();
-
-        // Prefer explore vendors, but keep only those that actually map to models.
-        const matchedExploreVendors = (vendors || []).filter((v) =>
-          allModels.some((m) => modelMatchesProvider(m, v)),
-        );
-
-        const effectiveVendors =
-          matchedExploreVendors.length > 0
-            ? matchedExploreVendors
-            : modelProviders;
-
-        if (effectiveVendors.length === 0) {
+        if (vendors.length === 0) {
           ctx.ui.notify('No subscription vendors found.', 'info');
           return;
         }
 
-        // Show vendor list
-        const vendorOptions = effectiveVendors.map(
-          (v) => v.charAt(0).toUpperCase() + v.slice(1),
-        );
+        // Track selected models in this session
+        const sessionSelectedModels: NanoGPTModel[] = [];
 
-        const selectedVendor = await ctx.ui.select(
-          'Subscription Vendors - Select provider',
-          ['Back', ...vendorOptions],
-        );
+        // Navigation loop: vendor -> models -> back to vendor
+        let continueNavigation = true;
+        while (continueNavigation) {
+          // Show vendor list with Finish option if models are selected
+          const vendorOptions = vendors.map(
+            (v) => v.charAt(0).toUpperCase() + v.slice(1),
+          );
 
-        if (!selectedVendor) return;
+          const finishOption = sessionSelectedModels.length > 0 
+            ? `✓ Finish (${sessionSelectedModels.length} models selected)`
+            : undefined;
 
-        // Handle "Back" option
-        if (selectedVendor === 'Back') {
-          ctx.ui.notify('Returning to main menu.', 'info');
-          return;
-        }
+          const vendorMenuOptions = [
+            'Back',
+            ...(finishOption ? [finishOption] : []),
+            ...vendorOptions,
+          ];
 
-        // Fetch models for this vendor
-        ctx.ui.notify(`Fetching ${selectedVendor} models...`, 'info');
-
-        // Debug: log owned_by values
-        console.log(
-          'All models owned_by:',
-          allModels.map((m) => m.owned_by),
-        );
-        console.log(
-          'Selected vendor (lowercase):',
-          selectedVendor.toLowerCase(),
-        );
-
-        // Filter by selected vendor
-        const vendorModels = allModels.filter((m) =>
-          modelMatchesProvider(m, selectedVendor),
-        );
-
-        console.log('Filtered models count:', vendorModels.length);
-
-        if (vendorModels.length === 0) {
-          ctx.ui.notify(`No models found for ${selectedVendor}.`, 'info');
-          return;
-        }
-
-        // Show models with capabilities
-        const items = vendorModels.map((m) => {
-          const caps = [];
-          if (m.capabilities?.vision) caps.push('[Vision]');
-          if (m.capabilities?.tool_calling) caps.push('[Tools]');
-          if (m.capabilities?.reasoning) caps.push('[Reasoning]');
-          const capStr = caps.length > 0 ? caps.join(' ') : '[Text]';
-          const context = m.context_length
-            ? `${(m.context_length / 1000).toFixed(0)}K`
-            : 'N/A';
-          return `${m.name || m.id}\n    ${capStr} | Subscription (2000 msg/day, 60K/month) | Context: ${context}`;
-        });
-
-        const selectedModel = await ctx.ui.select(
-          `${selectedVendor} - ${vendorModels.length} models`,
-          ['← Back to vendors', ...items],
-        );
-
-        // Handle "Back" option
-        if (selectedModel === '← Back to vendors') {
-          // Return to vendor selection by recursively calling the handler
-          // This will re-show the vendor list
-          ctx.ui.notify('Returning to vendor list...', 'info');
-
-          // Re-fetch vendors and show selection again
-          const vendorOptions = effectiveVendors.map((v) => {
-            return v.charAt(0).toUpperCase() + v.slice(1);
-          });
-
-          const backToVendor = await ctx.ui.select(
+          const selectedVendor = await ctx.ui.select(
             'Subscription Vendors - Select provider',
-            ['Back', ...vendorOptions],
+            vendorMenuOptions,
           );
 
-          if (!backToVendor || backToVendor === 'Back') {
-            ctx.ui.notify('Returning to main menu.', 'info');
-            return;
+          if (!selectedVendor || selectedVendor === 'Back') {
+            continueNavigation = false;
+            break;
           }
 
-          // Process the new vendor selection (copy-paste logic)
-          ctx.ui.notify(`Fetching ${backToVendor} models...`, 'info');
-
-          const anotherVendorModels = allModels.filter((m) =>
-            modelMatchesProvider(m, backToVendor),
-          );
-
-          if (anotherVendorModels.length === 0) {
-            ctx.ui.notify(`No models found for ${backToVendor}.`, 'info');
-            return;
+          if (selectedVendor.startsWith('✓ Finish')) {
+            continueNavigation = false;
+            break;
           }
 
-          const anotherItems = anotherVendorModels.map((m) => {
-            const caps = [];
-            if (m.capabilities?.vision) caps.push('[Vision]');
-            if (m.capabilities?.tool_calling) caps.push('[Tools]');
-            if (m.capabilities?.reasoning) caps.push('[Reasoning]');
-            const capStr = caps.length > 0 ? caps.join(' ') : '[Text]';
-            const context = m.context_length
-              ? `${(m.context_length / 1000).toFixed(0)}K`
-              : 'N/A';
-            return `${m.name || m.id}\n    ${capStr} | Subscription (2000 msg/day, 60K/month) | Context: ${context}`;
-          });
+          // Check if this is Others (formerly organization-owner)
+          const normalizedVendor = normalizeProviderName(selectedVendor);
+          const isOthers = normalizedVendor === 'others';
 
-          const anotherSelectedModel = await ctx.ui.select(
-            `${backToVendor} - ${anotherVendorModels.length} models`,
-            ['← Back to vendors', ...anotherItems],
-          );
-
-          if (
-            anotherSelectedModel &&
-            anotherSelectedModel.trim() &&
-            anotherSelectedModel !== '← Back to vendors'
-          ) {
-            const model = anotherVendorModels.find((m) =>
-              anotherSelectedModel.includes(m.id) ||
-              anotherSelectedModel.includes(m.name || ''),
+          // Filter models for selected vendor
+          let vendorModels: NanoGPTModel[];
+          if (isOthers) {
+            // For "Others", find text-only models with organization-owner or similar
+            vendorModels = allModels.filter((m) => {
+              const label = getModelProviderLabel(m);
+              const normalized = normalizeProviderName(label);
+              const isOrgOwner = normalized.includes('organization') || normalized.includes('owner');
+              // Only include text models (no vision, audio, video)
+              const isTextOnly = !m.capabilities?.vision && !m.capabilities?.audio && !m.capabilities?.video;
+              return isOrgOwner && isTextOnly;
+            });
+          } else {
+            vendorModels = allModels.filter((m) =>
+              modelMatchesProvider(m, selectedVendor),
             );
-            if (model) {
-              await addAndActivateModel(ctx, model);
+          }
+
+          if (vendorModels.length === 0) {
+            ctx.ui.notify(`No models found for ${selectedVendor}.`, 'info');
+            continue;
+          }
+
+          // If Others, show sub-provider menu with pagination
+          let shouldContinueToModels = true;
+          if (isOthers) {
+            // Extract sub-providers from model IDs (format: provider/model-name)
+            const subProviders = new Set<string>();
+            vendorModels.forEach((m) => {
+              if (m.id.includes('/')) {
+                const provider = m.id.split('/')[0];
+                subProviders.add(provider);
+              }
+            });
+
+            const subProviderList = Array.from(subProviders).sort();
+
+            if (subProviderList.length > 1) {
+              // Pagination for sub-providers
+              const pageSize = 20;
+              let page = 0;
+              const totalPages = Math.ceil(subProviderList.length / pageSize);
+              let selectedSubProvider: string | undefined;
+
+              while (!selectedSubProvider) {
+                const start = page * pageSize;
+                const end = Math.min(start + pageSize, subProviderList.length);
+                const pageItems = subProviderList.slice(start, end);
+
+                const subProviderOptions = pageItems.map(
+                  (sp) => sp.charAt(0).toUpperCase() + sp.slice(1),
+                );
+
+                const navOptions = [];
+                navOptions.push('← Back to vendors');
+                if (page > 0) navOptions.push('← Previous page');
+                if (page < totalPages - 1) navOptions.push('Next page →');
+
+                const allOptions = [...navOptions, ...subProviderOptions];
+
+                const selection = await ctx.ui.select(
+                  `${selectedVendor} - Providers (page ${page + 1}/${totalPages})`,
+                  allOptions,
+                );
+
+                if (!selection || selection === '← Back to vendors') {
+                  shouldContinueToModels = false;
+                  break;
+                }
+
+                if (selection === '← Previous page') {
+                  page--;
+                  continue;
+                }
+
+                if (selection === 'Next page →') {
+                  page++;
+                  continue;
+                }
+
+                selectedSubProvider = selection;
+              }
+
+              if (!selectedSubProvider) {
+                shouldContinueToModels = false;
+              } else {
+                // Filter models by sub-provider
+                const subProviderModels = vendorModels.filter((m) =>
+                  m.id.startsWith(`${selectedSubProvider.toLowerCase()}/`) ||
+                  m.id.startsWith(`${selectedSubProvider}/`),
+                );
+
+                if (subProviderModels.length === 0) {
+                  ctx.ui.notify(`No models found for ${selectedSubProvider}.`, 'info');
+                  shouldContinueToModels = false;
+                } else {
+                  // Replace vendorModels with filtered sub-provider models
+                  vendorModels = subProviderModels;
+                }
+              }
             }
           }
-          return;
+
+          // Skip model selection if user went back
+          if (!shouldContinueToModels) {
+            continue;
+          }
+
+          // Model selection loop with multi-select support
+          let inModelSelection = true;
+          // Initialize with already selected models from this vendor
+          const vendorSelectedModels: Set<string> = new Set(
+            vendorModels
+              .filter((m) => selectedModels.some((sm) => sm.id === m.id))
+              .map((m) => m.id)
+          );
+
+          while (inModelSelection) {
+            // Build model display items with checkbox and create a map for exact matching
+            const itemToModelMap = new Map<string, NanoGPTModel>();
+            const items = vendorModels.map((m) => {
+              const isSelected = vendorSelectedModels.has(m.id);
+              const checkbox = isSelected ? '✓' : '□';
+              const caps = [];
+              if (m.capabilities?.vision) caps.push('[Vision]');
+              if (m.capabilities?.tool_calling) caps.push('[Tools]');
+              if (m.capabilities?.reasoning) caps.push('[Reasoning]');
+              const capStr = caps.length > 0 ? caps.join(' ') : '[Text]';
+              const context = m.context_length
+                ? `${(m.context_length / 1000).toFixed(0)}K`
+                : 'N/A';
+              const displayText = `${checkbox} ${m.name || m.id}\n    ${capStr} | Subscription (2000 msg/day, 60K/month) | Context: ${context}`;
+              itemToModelMap.set(displayText, m);
+              return displayText;
+            });
+
+            const doneOption =
+              vendorSelectedModels.size > 0
+                ? `→ Done (${vendorSelectedModels.size} selected)`
+                : undefined;
+
+            const options = ['← Back to vendors', ...(doneOption ? [doneOption] : []), ...items];
+
+            const selection = await ctx.ui.select(
+              `${vendorModels[0]?.id.split('/')[0] || selectedVendor} - ${vendorModels.length} models (multi-select)`,
+              options,
+            );
+
+            if (!selection) {
+              inModelSelection = false;
+              continueNavigation = false;
+              break;
+            }
+
+            if (selection === '← Back to vendors') {
+              inModelSelection = false;
+              break;
+            }
+
+            if (selection.startsWith('→ Done')) {
+              // Finalize selection for this vendor and return to vendor menu
+              const modelsToAdd = vendorModels.filter((m) =>
+                vendorSelectedModels.has(m.id),
+              );
+              sessionSelectedModels.push(...modelsToAdd);
+              inModelSelection = false;
+              // Don't set continueNavigation = false, allow user to select from other vendors
+              break;
+            }
+
+            // Toggle model selection - use exact match from map
+            const model = itemToModelMap.get(selection);
+
+            if (model) {
+              if (vendorSelectedModels.has(model.id)) {
+                vendorSelectedModels.delete(model.id);
+              } else {
+                vendorSelectedModels.add(model.id);
+              }
+            }
+          }
         }
 
-        if (selectedModel && selectedModel.trim()) {
-          const model = vendorModels.find(
-            (m) =>
-              selectedModel.includes(m.id) ||
-              selectedModel.includes(m.name || ''),
+        // Register and activate selected models
+        if (sessionSelectedModels.length > 0) {
+          addModelsToSelection(sessionSelectedModels);
+          registerSelectedModels(ctx);
+          persistModelsToFile();
+
+          // Show confirmation message
+          const modelList = sessionSelectedModels
+            .map((m) => `✓ ${m.name || m.id}`)
+            .join('\n  ');
+          ctx.ui.notify(
+            `Modelos seleccionados (${sessionSelectedModels.length}):\n  ${modelList}`,
+            'info',
           );
-          if (model) {
-            await addAndActivateModel(ctx, model);
+
+          // Activate the first selected model
+          const firstModel = sessionSelectedModels[0];
+          const registeredModel = ctx.modelRegistry.find('nano-gpt', firstModel.id);
+          if (registeredModel) {
+            await pi.setModel(registeredModel);
           }
         }
       } catch (error) {
