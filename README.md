@@ -124,13 +124,7 @@ All commands support interactive filtering:
 1. **Provider Filter** - Filter by model provider:
    - OpenAI, Anthropic, Google, xAI, DeepSeek, Moonshot, Zhipu, Qwen, and more
 
-2. **Capability Filter** - Filter by model capabilities:
-   - Text only
-   - Vision/Image capable
-   - Audio capable
-   - Video capable
-   - Function calling (Tools)
-   - Reasoning models
+
 
 ## Model Information Display
 
